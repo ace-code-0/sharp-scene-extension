@@ -6,7 +6,7 @@
 
 从一张真实照片出发，利用 ML-SHARP 建立初始 3D Gaussian Splatting（3DGS）场景。
 
-通过移动 PerspectiveCamera 观察场景，在发现空白、缺失或不完整的区域时，使用 Stable Diffusion 1.5 进行受控图像补全，再通过 ML-SHARP 将生成图像转换为新的高斯场景，最终与原始场景合并。
+通过移动 PerspectiveCamera 观察场景，在发现空白、缺失或不完整的区域时，使用 Stable Diffusion 1.5 进行受控图像补全。审核通过的 Patch 会被合成回完整目标视角画面，再交给 ML-SHARP 对完整画面预测候选高斯，随后筛选新增区域对应的候选高斯，变换到场景世界坐标系并与原始场景合并。
 
 整个过程允许反复进行：
 
@@ -50,10 +50,10 @@ Original Photograph
  Human Review
         |
         v
- ML-SHARP Prediction
+ ML-SHARP Full-frame Prediction
         |
         v
- Gaussian Extraction
+ Candidate Gaussian Extraction
         |
         v
  Coordinate Transformation
@@ -191,11 +191,11 @@ SD 1.5 生成图像后，继续使用同一份相机参数调用 ML-SHARP。
 
 需要注意：赋予图片相机参数，并不意味着 SD 生成的内容必然符合严格的透视几何。生成结果仍然需要人工和多视角验证。
 
-## 5. 高斯融合
+## 5. 高斯提取与融合
 
 这是项目中需要重点验证的环节。
 
-ML-SHARP 对补充图像进行预测后，会产生一套新的高斯场景。
+ML-SHARP 对完整合成画面进行预测后，会产生覆盖整张画面的候选高斯集合。我们不使用这套预测结果直接替换原始场景，而是尝试筛选生成区域及其衔接区域对应的候选高斯。能够输出 PLY 不等于几何正确，也不等于新旧高斯能够正确融合。
 
 不能简单地将两份 PLY 文件拼接。
 
@@ -209,9 +209,9 @@ ML-SHARP 对补充图像进行预测后，会产生一套新的高斯场景。
 6. 处理新旧高斯的重叠、遮挡和边缘衔接。
 7. 重新渲染并检查融合结果。
 
-如果 SHARP 的输出按像素对应高斯，需要验证能否通过生成 Mask 直接筛选；否则需要设计基于投影范围的筛选机制。
+需要读取实际 predictor.output_resolution，将生成 Mask 映射到预测网格，并验证映射关系。高斯具有空间尺度，边界高斯可能跨越 Mask，因此需要设计边界及衔接带筛选策略，而不是简单二值裁切。
 
-位置、旋转和视角相关颜色参数的坐标变换也需要分别验证。
+当前 SHARP predict_image() 使用单位外参，因此预测高斯位于相机局部坐标系。系统必须使用当前视角的 Camera-to-World 位姿，将高斯均值和协方差（旋转、尺度）变换到统一世界坐标系。具体实现需要通过已知点和多视角渲染验证。
 
 ## 6. 人工验收与迭代
 
@@ -269,3 +269,75 @@ AI 不是一次性生成整个场景。
 - 所有控制条件可选。
 - AI 负责创作，程序负责数据管理和空间约束。
 - 人工验收决定是否接受修改。
+## 10. SHARP 输入策略、Patch 与焦距约定
+
+### 10.1 Patch 能否直接生成 3DGS？
+
+从接口层面看，SHARP 接收 RGB 图像并预测高斯。Patch 可以作为输入尝试预测，也可以导出 PLY。
+
+但这只说明模型能够运行，不代表 Patch 的几何可信。
+
+裁剪 Patch 缺少周围场景上下文。更重要的是，任意位置的裁剪会改变主点相对于 Patch 图像中心的位置，而当前 SHARP predict_image() 只构造中心主点的内参矩阵。
+
+因此，基础工作流不把裁剪 Patch 单独交给 SHARP。
+
+### 10.2 推荐输入：完整目标视角画面
+
+推荐流程：
+
+1. 使用当前 3DGS 和目标 PerspectiveCamera 渲染完整 RGB 画面。
+2. 在完整画面中指定需要补充的区域 Mask。
+3. 使用 SD 1.5 对该区域进行 Inpainting。
+4. 人工验收生成结果。
+5. 将验收后的生成区域合成回完整画面，Mask 外像素恢复为原始渲染结果。
+6. 将完整合成画面交给 SHARP，并显式传入目标相机的 f_px。
+7. 将 SHARP 输出视为整张画面的候选高斯，而不是直接替换原场景。
+8. 将生成 Mask 映射到 SHARP 输出网格，筛选新增区域及衔接区域的候选高斯。
+9. 对 Mask 外区域进行基线对比，检查预测是否改变了原有区域的候选几何。
+
+完整画面提供更多上下文，但不能保证生成内容的几何正确，也不能保证 SHARP 在 Mask 外的预测保持不变。
+
+### 10.3 EXIF、FOV 与 f_px
+
+当前 ML-SHARP 上游 io.load_rgb() 的处理逻辑：
+
+1. 优先读取 FocalLengthIn35mmFilm / FocalLenIn35mmFilm。
+2. 如果没有，则尝试读取 FocalLength。
+3. 如果仍然没有，则使用 30mm 作为回退值。
+4. 根据图像分辨率和 35mm 画幅对角线换算为像素焦距。
+
+普通原始照片的 EXIF 在其假设成立时可以提供焦距估计，但 AI 生成图片通常没有可信的相机 EXIF。
+
+本项目应直接从 PerspectiveCamera 计算并传入 f_px。
+
+对于垂直 FOV 为 fov_y、图像高度为 H 的标准居中透视相机：
+
+~~~python
+f_px = height / (2 * tan(fov_y / 2))
+~~~
+
+当前 SHARP 的 predict_image(predictor, image, f_px, device) 接口可以显式使用这个焦距。
+
+集成时应使用 Python API，而不是依赖 CLI 自动读取生成图片的 EXIF。
+
+### 10.4 相机内参与位姿是两件事
+
+焦距只描述内参，不包含相机在场景中的位置和旋转。
+
+当前 SHARP 内部构造：
+
+- fx = fy = f_px
+- cx = width / 2
+- cy = height / 2
+
+并使用单位外参将预测反投影到相机局部坐标系。
+
+调用 SHARP 后仍须使用当前 PerspectiveCamera 的 Camera-to-World 位姿，将候选高斯变换到项目世界坐标系。
+
+### 10.5 上游实现参考
+
+- [CLI prediction](https://github.com/apple-aiml-research/ml-sharp/blob/main/src/sharp/cli/predict.py)
+- [Image I/O and EXIF focal length](https://github.com/apple-aiml-research/ml-sharp/blob/main/src/sharp/utils/io.py)
+- [Gaussian representation and transforms](https://github.com/apple-aiml-research/ml-sharp/blob/main/src/sharp/utils/gaussians.py)
+
+集成时应固定 ML-SHARP 具体 commit/version，并以实际安装版本复核。
